@@ -1,0 +1,241 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci_and_build:
+    name: Build, Lint & Test (Single Artefact)
+    runs-on: ubuntu-latest
+    outputs:
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+      tarball_name: ${{ steps.meta.outputs.tarball_name }}
+      bundle_sha256: ${{ steps.package.outputs.bundle_sha256 }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint code
+        run: npm run lint
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Compute artefact metadata
+        id: meta
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=site-bundle-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "tarball_name=site-bundle-${SHORT_SHA}.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: Build single static artefact
+        run: npm run build
+
+      - name: Package and checksum single artefact
+        id: package
+        run: |
+          mkdir -p artifact
+          TARBALL="${{ steps.meta.outputs.tarball_name }}"
+          tar -czf "artifact/${TARBALL}" -C dist .
+          (
+            cd artifact
+            sha256sum "${TARBALL}" > "${TARBALL}.sha256"
+          )
+          BUNDLE_SHA256="$(awk '{print $1}' "artifact/${TARBALL}.sha256")"
+          echo "bundle_sha256=${BUNDLE_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "Built single artefact ${TARBALL} (SHA-256: ${BUNDLE_SHA256})"
+
+      - name: Upload single build artefact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 30
+
+  promote_staging:
+    name: Promote Artefact to Staging
+    needs: ci_and_build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: staging
+
+    steps:
+      - name: Download built artefact (no rebuild)
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.ci_and_build.outputs.artifact_name }}
+          path: artifact
+
+      - name: Verify artefact SHA-256 integrity
+        run: |
+          cd artifact
+          sha256sum -c "${{ needs.ci_and_build.outputs.tarball_name }}.sha256"
+          ACTUAL_SHA256="$(awk '{print $1}' "${{ needs.ci_and_build.outputs.tarball_name }}.sha256")"
+          if [ "${ACTUAL_SHA256}" != "${{ needs.ci_and_build.outputs.bundle_sha256 }}" ]; then
+            echo "Checksum mismatch: expected ${{ needs.ci_and_build.outputs.bundle_sha256 }}, got ${ACTUAL_SHA256}"
+            exit 1
+          fi
+
+      - name: Extract and smoke-test staging artefact
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p staging-dist
+          tar -xzf "artifact/${{ needs.ci_and_build.outputs.tarball_name }}" -C staging-dist
+
+          python3 -m http.server 4173 --directory staging-dist >/tmp/staging-server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "${SERVER_PID}" 2>/dev/null || true' EXIT
+
+          for _ in $(seq 1 10); do
+            if curl -sf http://127.0.0.1:4173/version.json >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl -sf http://127.0.0.1:4173/ | grep -q "LIVE ARTEFACT"
+          curl -sf http://127.0.0.1:4173/version.json > /tmp/staging-version.json
+          node -e '
+            const fs = require("node:fs");
+            const meta = JSON.parse(fs.readFileSync("/tmp/staging-version.json", "utf8"));
+            if (meta.commitSha !== process.env.EXPECTED_SHA) {
+              throw new Error(`Expected commitSha ${process.env.EXPECTED_SHA}, got ${meta.commitSha}`);
+            }
+            console.log("Staging HTTP smoke check passed:", meta);
+          '
+
+      - name: Write staging promotion summary
+        run: |
+          {
+            echo "## Staging Promotion Passed"
+            echo "- **Artefact**: \`${{ needs.ci_and_build.outputs.tarball_name }}\`"
+            echo "- **SHA-256**: \`${{ needs.ci_and_build.outputs.bundle_sha256 }}\`"
+            echo "- **Commit**: \`${{ github.sha }}\`"
+            echo "- **Rebuilt?**: No — downloaded exact artefact from \`ci_and_build\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy_production:
+    name: Deploy Artefact to Production
+    needs: [ci_and_build, promote_staging]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Download promoted artefact (no rebuild)
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.ci_and_build.outputs.artifact_name }}
+          path: artifact
+
+      - name: Verify artefact SHA-256 integrity
+        run: |
+          cd artifact
+          sha256sum -c "${{ needs.ci_and_build.outputs.tarball_name }}.sha256"
+          ACTUAL_SHA256="$(awk '{print $1}' "${{ needs.ci_and_build.outputs.tarball_name }}.sha256")"
+          if [ "${ACTUAL_SHA256}" != "${{ needs.ci_and_build.outputs.bundle_sha256 }}" ]; then
+            echo "Checksum mismatch: expected ${{ needs.ci_and_build.outputs.bundle_sha256 }}, got ${ACTUAL_SHA256}"
+            exit 1
+          fi
+
+      - name: Extract promoted artefact for GitHub Pages
+        run: |
+          mkdir -p prod-dist
+          tar -xzf "artifact/${{ needs.ci_and_build.outputs.tarball_name }}" -C prod-dist
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - name: Upload Pages artefact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: prod-dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Verify live production endpoint
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          for attempt in $(seq 1 12); do
+            if curl -sf "${PAGE_URL}version.json" > /tmp/live-version.json; then
+              if node -e '
+                const fs = require("node:fs");
+                const meta = JSON.parse(fs.readFileSync("/tmp/live-version.json", "utf8"));
+                if (meta.commitSha === process.env.EXPECTED_SHA) {
+                  console.log("Live production check passed:", meta);
+                  process.exit(0);
+                }
+                console.log("Waiting for CDN propagation; saw:", meta.commitSha);
+                process.exit(1);
+              '; then
+                exit 0
+              fi
+            fi
+            echo "Attempt ${attempt}/12 waiting for ${PAGE_URL}version.json..."
+            sleep 5
+          done
+          echo "Live verification timed out."
+          exit 1
+
+      - name: Publish immutable release artefact for rollback
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="deploy-${{ needs.ci_and_build.outputs.short_sha }}"
+          TARBALL="artifact/${{ needs.ci_and_build.outputs.tarball_name }}"
+          CHECKSUM="${TARBALL}.sha256"
+
+          if gh release view "${TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${TARBALL}" "${CHECKSUM}" --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "${TAG}" "${TARBALL}" "${CHECKSUM}" \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "Release ${TAG}" \
+              --notes "Immutable promoted artefact for commit \`${{ github.sha }}\` (SHA-256: \`${{ needs.ci_and_build.outputs.bundle_sha256 }}\`)."
+          fi
+
+      - name: Write production deployment summary
+        run: |
+          {
+            echo "## Production Deployment Succeeded"
+            echo "- **Live URL**: ${{ steps.deployment.outputs.page_url }}"
+            echo "- **Release Tag**: \`deploy-${{ needs.ci_and_build.outputs.short_sha }}\`"
+            echo "- **Artefact**: \`${{ needs.ci_and_build.outputs.tarball_name }}\`"
+            echo "- **SHA-256**: \`${{ needs.ci_and_build.outputs.bundle_sha256 }}\`"
+            echo "- **Commit**: \`${{ github.sha }}\`"
+            echo "- **Rebuilt?**: No — promoted exact artefact from \`ci_and_build\`."
+          } >> "$GITHUB_STEP_SUMMARY"

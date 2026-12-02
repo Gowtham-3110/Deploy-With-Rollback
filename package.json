@@ -1,14 +1,15 @@
 {
-  "name": "ci-pipeline-drill",
+  "name": "deploy-with-rollback",
   "version": "1.0.0",
-  "description": "Minimal Node.js project demonstrating a GitHub Actions CI pipeline with install, lint, and test stages.",
+  "description": "Automated main-branch deployment pipeline with single-artefact promotion and tested rollback (Task 03).",
   "type": "module",
   "main": "src/index.js",
   "scripts": {
     "lint": "eslint .",
-    "test": "node --test"
+    "test": "node --test",
+    "build": "node scripts/build.mjs"
   },
-  "keywords": ["ci", "github-actions", "devops"],
+  "keywords": ["ci", "cd", "github-actions", "rollback", "devops"],
   "author": "Gowtham-3110",
   "license": "MIT",
   "devDependencies": {

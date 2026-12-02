@@ -3,7 +3,7 @@ import globals from "globals";
 
 export default [
   {
-    ignores: ["node_modules/**", "coverage/**"],
+    ignores: ["node_modules/**", "coverage/**", "dist/**", "artifact/**"],
   },
   js.configs.recommended,
   {
@@ -19,6 +19,14 @@ export default [
       "no-unused-vars": "error",
       "no-var": "error",
       "prefer-const": "error",
+    },
+  },
+  {
+    files: ["src/client.js"],
+    languageOptions: {
+      globals: {
+        ...globals.browser,
+      },
     },
   },
 ];

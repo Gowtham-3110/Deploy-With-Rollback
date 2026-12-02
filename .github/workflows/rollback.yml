@@ -1,0 +1,199 @@
+name: Rollback Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to restore (e.g. deploy-abc1234, or "previous" for prior release)'
+        required: true
+        default: 'previous'
+        type: string
+      reason:
+        description: 'Reason for rollback'
+        required: true
+        default: 'Rollback drill / incident mitigation'
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    name: Restore & Deploy Previous Artefact
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Resolve target release tag
+        id: target
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          LIVE_VERSION_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/version.json
+        run: |
+          if [ "${INPUT_TAG}" != "previous" ]; then
+            echo "tag=${INPUT_TAG}" >> "$GITHUB_OUTPUT"
+            echo "Using explicit release tag: ${INPUT_TAG}"
+            exit 0
+          fi
+
+          LIVE_TAG=""
+          if curl -sf "${LIVE_VERSION_URL}" > /tmp/current-live.json; then
+            LIVE_TAG="$(node -e '
+              const fs = require("node:fs");
+              const data = JSON.parse(fs.readFileSync("/tmp/current-live.json", "utf8"));
+              process.stdout.write(data.releaseTag || "");
+            ')"
+          fi
+
+          gh release list --repo "${{ github.repository }}" --limit 20 --json tagName,isDraft,isPrerelease > /tmp/releases.json
+          TARGET_TAG="$(LIVE_TAG="${LIVE_TAG}" node -e '
+            const fs = require("node:fs");
+            const releases = JSON.parse(fs.readFileSync("/tmp/releases.json", "utf8"))
+              .filter((r) => !r.isDraft && !r.isPrerelease && r.tagName.startsWith("deploy-"));
+
+            if (releases.length < 2) {
+              console.error("Need at least two deploy-* releases to roll back to previous.");
+              process.exit(1);
+            }
+
+            const liveTag = process.env.LIVE_TAG;
+            const candidate = liveTag
+              ? releases.find((r) => r.tagName !== liveTag)
+              : releases[1];
+
+            if (!candidate) {
+              console.error("Could not find a previous release different from live tag:", liveTag);
+              process.exit(1);
+            }
+            process.stdout.write(candidate.tagName);
+          ')"
+
+          echo "tag=${TARGET_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved previous release tag: ${TARGET_TAG} (live was: ${LIVE_TAG:-unknown})"
+
+      - name: Download immutable release artefact (no rebuild)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p artifact
+          gh release download "${{ steps.target.outputs.tag }}" \
+            --repo "${{ github.repository }}" \
+            --pattern "site-bundle-*" \
+            --dir artifact
+
+      - name: Verify SHA-256 checksum and inspect restored artefact
+        id: verify
+        run: |
+          cd artifact
+          CHECKSUM_FILE="$(ls *.tar.gz.sha256 | head -n 1)"
+          TARBALL_FILE="$(ls *.tar.gz | head -n 1)"
+          sha256sum -c "${CHECKSUM_FILE}"
+          BUNDLE_SHA256="$(awk '{print $1}' "${CHECKSUM_FILE}")"
+
+          cd ..
+          mkdir -p rollback-dist
+          tar -xzf "artifact/${TARBALL_FILE}" -C rollback-dist
+
+          TARBALL_FILE="${TARBALL_FILE}" BUNDLE_SHA256="${BUNDLE_SHA256}" node -e '
+            const fs = require("node:fs");
+            const meta = JSON.parse(fs.readFileSync("rollback-dist/version.json", "utf8"));
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, [
+              `expected_sha=${meta.commitSha}`,
+              `short_sha=${meta.shortSha}`,
+              `version=${meta.version}`,
+              `built_at=${meta.builtAt}`,
+              `release_tag=${meta.releaseTag}`,
+              `tarball_name=${process.env.TARBALL_FILE}`,
+              `bundle_sha256=${process.env.BUNDLE_SHA256}`,
+            ].join("\n") + "\n");
+            console.log("Verified restored artefact metadata:", meta);
+          '
+
+      - name: Smoke-test restored artefact before switching traffic
+        env:
+          EXPECTED_SHA: ${{ steps.verify.outputs.expected_sha }}
+        run: |
+          python3 -m http.server 4174 --directory rollback-dist >/tmp/rollback-server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "${SERVER_PID}" 2>/dev/null || true' EXIT
+
+          for _ in $(seq 1 10); do
+            if curl -sf http://127.0.0.1:4174/version.json >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl -sf http://127.0.0.1:4174/ | grep -q "LIVE ARTEFACT"
+          curl -sf http://127.0.0.1:4174/version.json > /tmp/rollback-smoke.json
+          node -e '
+            const fs = require("node:fs");
+            const meta = JSON.parse(fs.readFileSync("/tmp/rollback-smoke.json", "utf8"));
+            if (meta.commitSha !== process.env.EXPECTED_SHA) {
+              throw new Error(`Expected ${process.env.EXPECTED_SHA}, got ${meta.commitSha}`);
+            }
+            console.log("Rollback pre-deploy smoke check passed:", meta);
+          '
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - name: Upload restored Pages artefact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: rollback-dist
+
+      - name: Deploy restored artefact to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Verify live production reverted cleanly
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+          EXPECTED_SHA: ${{ steps.verify.outputs.expected_sha }}
+          EXPECTED_BUILT_AT: ${{ steps.verify.outputs.built_at }}
+        run: |
+          for attempt in $(seq 1 12); do
+            if curl -sf "${PAGE_URL}version.json" > /tmp/live-rollback.json; then
+              if node -e '
+                const fs = require("node:fs");
+                const meta = JSON.parse(fs.readFileSync("/tmp/live-rollback.json", "utf8"));
+                if (meta.commitSha === process.env.EXPECTED_SHA && meta.builtAt === process.env.EXPECTED_BUILT_AT) {
+                  console.log("Live rollback verification passed:", meta);
+                  process.exit(0);
+                }
+                console.log("Waiting for CDN propagation; saw:", meta);
+                process.exit(1);
+              '; then
+                exit 0
+              fi
+            fi
+            echo "Attempt ${attempt}/12 waiting for ${PAGE_URL}version.json..."
+            sleep 5
+          done
+          echo "Live rollback verification timed out."
+          exit 1
+
+      - name: Write rollback audit summary
+        run: |
+          {
+            echo "## Production Rollback Succeeded"
+            echo "- **Live URL**: ${{ steps.deployment.outputs.page_url }}"
+            echo "- **Target Release**: \`${{ steps.target.outputs.tag }}\`"
+            echo "- **Restored Version**: \`${{ steps.verify.outputs.version }}\`"
+            echo "- **Restored Commit**: \`${{ steps.verify.outputs.expected_sha }}\`"
+            echo "- **Original Build Timestamp**: \`${{ steps.verify.outputs.built_at }}\`"
+            echo "- **Reason**: ${{ inputs.reason }}"
+            echo "- **Rebuilt?**: No — restored pre-built immutable tarball from GitHub Release."
+          } >> "$GITHUB_STEP_SUMMARY"
