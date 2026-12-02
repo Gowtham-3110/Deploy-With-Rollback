@@ -46,7 +46,7 @@ jobs:
           fi
 
           LIVE_TAG=""
-          if curl -sf "${LIVE_VERSION_URL}" > /tmp/current-live.json; then
+          if curl -sf "${LIVE_VERSION_URL}?cb=$(date +%s)" > /tmp/current-live.json; then
             LIVE_TAG="$(node -e '
               const fs = require("node:fs");
               const data = JSON.parse(fs.readFileSync("/tmp/current-live.json", "utf8"));
@@ -152,6 +152,9 @@ jobs:
         with:
           path: rollback-dist
 
+      - name: Wait for Pages artefact metadata propagation
+        run: sleep 5
+
       - name: Deploy restored artefact to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
@@ -163,7 +166,7 @@ jobs:
           EXPECTED_BUILT_AT: ${{ steps.verify.outputs.built_at }}
         run: |
           for attempt in $(seq 1 12); do
-            if curl -sf "${PAGE_URL}version.json" > /tmp/live-rollback.json; then
+            if curl -sf "${PAGE_URL}version.json?cb=$(date +%s)" > /tmp/live-rollback.json; then
               if node -e '
                 const fs = require("node:fs");
                 const meta = JSON.parse(fs.readFileSync("/tmp/live-rollback.json", "utf8"));

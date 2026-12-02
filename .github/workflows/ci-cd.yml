@@ -178,6 +178,9 @@ jobs:
         with:
           path: prod-dist
 
+      - name: Wait for Pages artefact metadata propagation
+        run: sleep 5
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
@@ -188,7 +191,7 @@ jobs:
           EXPECTED_SHA: ${{ github.sha }}
         run: |
           for attempt in $(seq 1 12); do
-            if curl -sf "${PAGE_URL}version.json" > /tmp/live-version.json; then
+            if curl -sf "${PAGE_URL}version.json?cb=$(date +%s)" > /tmp/live-version.json; then
               if node -e '
                 const fs = require("node:fs");
                 const meta = JSON.parse(fs.readFileSync("/tmp/live-version.json", "utf8"));
