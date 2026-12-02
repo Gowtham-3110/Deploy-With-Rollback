@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { add, multiply, isEven, buildVersionPayload } from "../src/index.js";
+import { add, subtract, multiply, isEven, buildVersionPayload } from "../src/index.js";
 import { escapeHtml, renderDashboardHtml } from "../src/site.js";
 
 describe("math utilities", () => {
@@ -11,6 +11,11 @@ describe("math utilities", () => {
 
   it("throws TypeError when add receives non-numbers", () => {
     assert.throws(() => add("2", 3), TypeError);
+  });
+
+  it("subtracts two numbers correctly", () => {
+    assert.equal(subtract(10, 3), 7);
+    assert.throws(() => subtract("10", 3), TypeError);
   });
 
   it("multiplies two numbers correctly", () => {
