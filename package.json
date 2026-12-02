@@ -1,7 +1,7 @@
 {
   "name": "deploy-with-rollback",
-  "version": "1.0.0",
-  "description": "Automated main-branch deployment pipeline with single-artefact promotion and tested rollback (Task 03).",
+  "version": "1.1.0",
+  "description": "Release 1.1.0: Added subtraction helper to math utilities (rollback drill target).",
   "type": "module",
   "main": "src/index.js",
   "scripts": {
